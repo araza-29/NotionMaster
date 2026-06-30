@@ -23,23 +23,24 @@ const discordClient = new Client({
 const notion = new NotionClient({ auth: process.env.NOTION_INTEGRATION_TOKEN });
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
+// 🚀 NEW: MULTI-CHANNEL ROUTER
 const channelRouter = {
-  "1521061785556488314": "381422f573e280e3bdddd5a4b17ba19a"
+  // Your Rat Race (Job Hunt) Channel
+  "1521061785556488314": { dbId: "381422f573e280e3bdddd5a4b17ba19a", type: "job" },
+  // ADD YOUR NEW TODO CHANNEL ID AND NOTION DATABASE ID HERE 👇
+  "YOUR_NEW_TODO_CHANNEL_ID": { dbId: "YOUR_TODO_DATABASE_ID", type: "todo" }
 };
 
 // --- 3. GLOBAL SCHEMA CACHE ---
 const schemaCache = {}; 
-const CACHE_TTL = 60 * 60 * 1000; // 1 Hour
+const CACHE_TTL = 60 * 60 * 1000; 
 
 async function getDatabaseSchema(targetDatabaseId) {
   const now = Date.now();
-  
   if (schemaCache[targetDatabaseId] && (now - schemaCache[targetDatabaseId].timestamp < CACHE_TTL)) {
-    console.log("Using cached Notion database schema...");
     return schemaCache[targetDatabaseId].data;
   }
 
-  console.log("Cache miss. Fetching fresh schema from Notion...");
   const databaseMeta = await notion.databases.retrieve({ database_id: targetDatabaseId });
   let schemaProperties;
   let targetParentPayload;
@@ -55,59 +56,64 @@ async function getDatabaseSchema(targetDatabaseId) {
   }
 
   const cachedResult = { schemaProperties, targetParentPayload };
-  schemaCache[targetDatabaseId] = {
-    timestamp: now,
-    data: cachedResult
-  };
-
+  schemaCache[targetDatabaseId] = { timestamp: now, data: cachedResult };
   return cachedResult;
 }
 
 // --- 4. THE HEADLESS WEB SCRAPER ---
 async function scrapeUrlText(url) {
-  console.log(`Spinning up stealth browser for: ${url}...`);
   let browser;
   try {
-    browser = await puppeteer.launch({ 
-      headless: "new",
-      args: ['--no-sandbox', '--disable-setuid-sandbox'] 
-    });
+    browser = await puppeteer.launch({ headless: "new", args: ['--no-sandbox', '--disable-setuid-sandbox'] });
     const page = await browser.newPage();
-    await page.setViewport({ width: 1280, height: 800 });
     await page.goto(url, { waitUntil: 'networkidle2', timeout: 45000 });
     const text = await page.evaluate(() => {
-      document.querySelectorAll('script, style, nav, footer, noscript, header, [role="navigation"]').forEach(el => el.remove());
+      document.querySelectorAll('script, style, nav, footer, noscript').forEach(el => el.remove());
       return document.body.innerText.replace(/\s+/g, ' ').trim();
     });
     await browser.close();
     return text.substring(0, 5000); 
   } catch (error) {
-    console.log(`Headless scrape failed for ${url}:`, error.message);
     if (browser) await browser.close();
     return null;
   }
 }
 
-// --- 5. DETAILED JOB-HUNT AI PARSER ---
-async function extractDataUsingSchema(aiParts, schemaProperties) {
+// --- 5. DYNAMIC MULTI-AGENT PARSER ---
+async function extractDataUsingSchema(aiParts, schemaProperties, taskType) {
   const columnBlueprint = Object.entries(schemaProperties).map(([name, schema]) => {
     return `- "${name}" (Type: ${schema.type})`;
   });
 
+  // Inject real-world time so the AI knows what "tomorrow" or "next Friday" means!
+  const today = new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+
+  let specificRules = "";
+  if (taskType === "job") {
+    specificRules = `
+      4. STATUS RULE: Default the "Status" column to "To Apply".
+      5. TAGS RULE: Extract core programming languages (e.g., "React", "Node.js") as an array.
+      6. EXPERIENCE RULE: Summarize the "Experience Level" in 1 to 3 words MAX.
+      7. SALARY RULE: Extract the full salary range exactly as written.
+    `;
+  } else if (taskType === "todo") {
+    specificRules = `
+      4. TASK BREAKDOWN RULE: If the user provides a paragraph with multiple distinct tasks (e.g., "Finish my project AND do this module"), break them down into completely separate logical tasks.
+      5. DATE RULE: The user may use relative time (e.g., "tomorrow", "next week"). Today's actual date is **${today}**. You MUST convert their relative time into a strict "YYYY-MM-DD" format and map it to any Date columns.
+      6. STATUS RULE: If there is a status column, default it to "To Do" or "Not Started".
+    `;
+  }
+
   const instructions = `
-    You are an expert AI data entry assistant parsing job postings into a structural database row.
-    
+    You are an expert AI data entry assistant.
     Target Database Columns:
     ${columnBlueprint.join('\n')}
     
     Instructions:
-    1. Extract all matching information from the text/image to fill the database columns.
-    2. Respond ONLY with a valid flat JSON object mapping column names to extracted values. Do not include markdown code block backticks.
-    3. CRITICAL VALIDATION: Add a special key called "_isValid" (boolean). Set to true ONLY IF the input contains actual useful job application info or recognizable company details. Set to false if it's a login screen or junk text.
-    4. STATUS WORKFLOW RULE: If there is a column for "Status", default its value to "To Apply" UNLESS the text explicitly indicates an application has already been submitted or an interview is scheduled.
-    5. TECH STACK / TAGS RULE: If a column relates to "Tags", "Skills", or "Tech Stack", return an array of strings (or a comma-separated string) containing the core programming languages and frameworks requested (e.g., "React", "Node.js", "TypeScript").
-    6. EXPERIENCE LEVEL RULE: Identify if the role is tailored for junior engineering levels. If there's a matching column for experience level or comments, explicitly note if it mentions "Junior", "Associate", "Entry-Level", or specific years of experience requirements.
-    7. For numbers, return a pure number type or null.
+    1. Extract all matching information from the input to fill the database columns.
+    2. RESPOND ONLY WITH A JSON ARRAY OF OBJECTS (e.g., [ {task 1}, {task 2} ]). Even if there is only 1 item, wrap it in an array!
+    3. CRITICAL VALIDATION: Add a special key called "_isValid" (boolean) to each object. Set to true if it contains actual data.
+    ${specificRules}
   `;
 
   aiParts.unshift({ text: instructions });
@@ -124,13 +130,19 @@ async function extractDataUsingSchema(aiParts, schemaProperties) {
 // --- 6. THE MESSAGE LISTENER ---
 discordClient.on('messageCreate', async (message) => {
   if (message.author.bot) return;
-  const targetDatabaseId = channelRouter[message.channelId];
-  if (!targetDatabaseId) return;
+  
+  const route = channelRouter[message.channelId];
+  if (!route) return; // Ignore messages in unassigned channels
+
+  const safeRemoveReaction = async () => {
+    try {
+      const reaction = message.reactions.cache.get('👀');
+      if (reaction) await reaction.users.remove(discordClient.user.id);
+    } catch (e) {}
+  };
 
   try {
-    console.log(`\n--- New Message received from channel: ${message.channelId} ---`);
     await message.react('👀');
-
     let geminiPayloadParts = [];
 
     // Step 1: Text & Link Scraping
@@ -140,89 +152,101 @@ discordClient.on('messageCreate', async (message) => {
 
     if (urlsFound && urlsFound.length > 0) {
       const scrapedText = await scrapeUrlText(urlsFound[0]);
-      if (scrapedText) {
-        finalPromptText = `User Context: ${message.content}\n\nWebpage Content:\n${scrapedText}`;
-      }
+      finalPromptText = scrapedText 
+        ? `User Context: ${message.content}\nScraped URL: ${urlsFound[0]}\nWebpage Content:\n${scrapedText}`
+        : `User Context: ${message.content}\nScraped URL: ${urlsFound[0]}`;
     }
     
     geminiPayloadParts.push({ text: `User Input: "${finalPromptText}"` });
 
-    // Step 2: Image Scraping (Vision Processing)
+    // Step 2: Image Scraping
     if (message.attachments.size > 0) {
       const attachment = message.attachments.first();
-      if (attachment.contentType && attachment.contentType.startsWith('image/')) {
-        console.log("Downloading image for Gemini Vision processing...");
+      if (attachment.contentType?.startsWith('image/')) {
         const imageResponse = await axios.get(attachment.url, { responseType: 'arraybuffer' });
-        const base64Data = Buffer.from(imageResponse.data, 'binary').toString('base64');
-        
         geminiPayloadParts.push({
-          inlineData: {
-            data: base64Data,
-            mimeType: attachment.contentType
-          }
+          inlineData: { data: Buffer.from(imageResponse.data, 'binary').toString('base64'), mimeType: attachment.contentType }
         });
       }
     }
 
-    // Step 3: Fetch cached or fresh schema
-    const { schemaProperties, targetParentPayload } = await getDatabaseSchema(targetDatabaseId);
+    // Step 3: Fetch Schema
+    const { schemaProperties, targetParentPayload } = await getDatabaseSchema(route.dbId);
 
-    // Step 4: Run AI Inference
-    const extractedData = await extractDataUsingSchema(geminiPayloadParts, schemaProperties);
-    console.log("AI Extracted Values:", extractedData);
+    // Step 4: Run AI Inference (Now expects an ARRAY of tasks back)
+    const extractedDataArray = await extractDataUsingSchema(geminiPayloadParts, schemaProperties, route.type);
+    console.log("AI Extracted Array:", extractedDataArray);
 
-    // Step 5: Content Validation Barrier
-    if (extractedData._isValid === false) {
-      await message.reactions.removeAll();
-      await message.react('⚠️');
-      await message.reply("🛑 **Unable to Extract Details!**\nI couldn't identify job details from that input. If it was a link, it might be blocking bot traffic. If it was an image, make sure the text is clear.");
-      return; 
-    }
+    let createdCount = 0;
 
-    // Step 6: Map to Notion Properties Payload
-    const finalPropertiesPayload = {};
-    for (const [columnName, columnSchema] of Object.entries(schemaProperties)) {
-      const aiValue = extractedData[columnName];
-      if (aiValue === undefined || aiValue === null || columnName === '_isValid') continue;
+    // 🚀 NEW: LOOP THROUGH EVERY EXTRACTED TASK
+    for (const extractedData of extractedDataArray) {
+      if (extractedData._isValid === false) continue;
 
-      switch (columnSchema.type) {
-        case 'title':
-          finalPropertiesPayload[columnName] = { title: [{ text: { content: String(aiValue) } }] };
-          break;
-        case 'rich_text':
-          finalPropertiesPayload[columnName] = { rich_text: [{ text: { content: String(aiValue) } }] };
-          break;
-        case 'number':
-          const parsedNumber = Number(aiValue);
-          if (!isNaN(parsedNumber)) finalPropertiesPayload[columnName] = { number: parsedNumber };
-          break;
-        case 'select':
-          finalPropertiesPayload[columnName] = { select: { name: String(aiValue).trim() } };
-          break;
-        case 'multi_select':
-          const tagsArray = Array.isArray(aiValue) 
-            ? aiValue 
-            : String(aiValue).split(',').map(t => t.trim());
-          finalPropertiesPayload[columnName] = {
-            multi_select: tagsArray.filter(Boolean).map(tag => ({ name: tag }))
-          };
-          break;
+      const finalPropertiesPayload = {};
+      for (const [columnName, columnSchema] of Object.entries(schemaProperties)) {
+        const aiValue = extractedData[columnName];
+        if (aiValue === undefined || aiValue === null || columnName === '_isValid') continue;
+
+        switch (columnSchema.type) {
+          case 'title':
+            finalPropertiesPayload[columnName] = { title: [{ text: { content: String(aiValue) } }] };
+            break;
+          case 'rich_text':
+            finalPropertiesPayload[columnName] = { rich_text: [{ text: { content: String(aiValue) } }] };
+            break;
+          case 'number':
+            const parsedNumber = Number(aiValue);
+            if (!isNaN(parsedNumber)) finalPropertiesPayload[columnName] = { number: parsedNumber };
+            break;
+          case 'select':
+            finalPropertiesPayload[columnName] = { select: { name: String(aiValue).trim() } };
+            break;
+          case 'multi_select':
+            const tagsArray = Array.isArray(aiValue) ? aiValue : String(aiValue).split(',').map(t => t.trim());
+            finalPropertiesPayload[columnName] = { multi_select: tagsArray.filter(Boolean).map(tag => ({ name: tag })) };
+            break;
+          case 'url':
+            let validUrl = String(aiValue).trim();
+            if (!validUrl.startsWith('http')) validUrl = `https://${validUrl}`;
+            finalPropertiesPayload[columnName] = { url: validUrl };
+            break;
+          case 'email':
+            finalPropertiesPayload[columnName] = { email: String(aiValue).trim() };
+            break;
+          case 'date':
+            // Maps the exact YYYY-MM-DD calculated by Gemini into Notion's calendar!
+            finalPropertiesPayload[columnName] = { date: { start: String(aiValue).trim() } };
+            break;
+        }
       }
+
+      if (urlsFound && urlsFound.length > 0) {
+        if (schemaProperties['Reference Link']) finalPropertiesPayload['Reference Link'] = { url: urlsFound[0] };
+        else if (schemaProperties['Website']) finalPropertiesPayload['Website'] = { url: urlsFound[0] };
+      }
+
+      // Push each individual task payload directly to Notion
+      await notion.pages.create({
+        parent: targetParentPayload,
+        properties: finalPropertiesPayload
+      });
+      createdCount++;
     }
 
-    // Step 7: Push payload directly to Notion
-    await notion.pages.create({
-      parent: targetParentPayload,
-      properties: finalPropertiesPayload
-    });
-
-    await message.reactions.removeAll();
-    await message.react('🤖');
-    await message.react('✅');
+    await safeRemoveReaction();
+    
+    if (createdCount > 0) {
+      await message.react('🤖');
+      await message.react('✅');
+    } else {
+      await message.react('⚠️');
+      await message.reply("🛑 **Unable to Extract Details!** Couldn't parse the data properly.");
+    }
     
   } catch (error) {
     console.error("Dynamic Sync Error:", error);
-    await message.reactions.removeAll();
+    await safeRemoveReaction();
     await message.react('❌');
   }
 });
