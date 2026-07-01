@@ -10,7 +10,8 @@ import axios from 'axios';
 puppeteer.use(StealthPlugin());
 dotenv.config();
 
-// --- 1. WEB SERVER ---
+// --- 1. WEB SERVER (KEEPS CLOUD INSTANCES AWAKE) ---
+// Remember to hook this URL up to cron-job.org or UptimeRobot to ping every 14 minutes!
 const app = express();
 const port = process.env.PORT || 3000;
 app.get('/', (req, res) => res.send('Enterprise Notion AI Agent is online!'));
@@ -23,12 +24,12 @@ const discordClient = new Client({
 const notion = new NotionClient({ auth: process.env.NOTION_INTEGRATION_TOKEN });
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
-// 🚀 NEW: MULTI-CHANNEL ROUTER
+// 🚀 MULTI-CHANNEL ROUTER
 const channelRouter = {
   // Your Rat Race (Job Hunt) Channel
   "1521061785556488314": { dbId: "381422f573e280e3bdddd5a4b17ba19a", type: "job" },
-  // ADD YOUR NEW TODO CHANNEL ID AND NOTION DATABASE ID HERE 👇
-  "YOUR_NEW_TODO_CHANNEL_ID": { dbId: "YOUR_TODO_DATABASE_ID", type: "todo" }
+  // Your Brain Dump (Todo) Channel
+  "YOUR_DISCORD_TODO_CHANNEL_ID": { dbId: "YOUR_CALENDAR_DATABASE_ID", type: "todo" }
 };
 
 // --- 3. GLOBAL SCHEMA CACHE ---
@@ -85,22 +86,24 @@ async function extractDataUsingSchema(aiParts, schemaProperties, taskType) {
     return `- "${name}" (Type: ${schema.type})`;
   });
 
-  // Inject real-world time so the AI knows what "tomorrow" or "next Friday" means!
-  const today = new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+  // Inject real-world time in both readable and strict ISO formats
+  const todayText = new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+  const todayISO = new Date().toISOString().split('T')[0];
 
   let specificRules = "";
   if (taskType === "job") {
     specificRules = `
-      4. STATUS RULE: Default the "Status" column to "To Apply".
+      4. STATUS RULE: Default the "Status" column to "To Apply". HOWEVER, if the user explicitly writes at the top or bottom of their message that they "applied" or "have applied", you MUST override this and set the status to "Applied".
       5. TAGS RULE: Extract core programming languages (e.g., "React", "Node.js") as an array.
       6. EXPERIENCE RULE: Summarize the "Experience Level" in 1 to 3 words MAX.
       7. SALARY RULE: Extract the full salary range exactly as written.
+      8. DATE RULE: Any date value (like 'Application Date') MUST be formatted as a valid ISO 8601 string (YYYY-MM-DD). Do not write literal words like "July 1". For reference, today's date in ISO format is ${todayISO}.
     `;
   } else if (taskType === "todo") {
     specificRules = `
-      4. TASK BREAKDOWN RULE: If the user provides a paragraph with multiple distinct tasks (e.g., "Finish my project AND do this module"), break them down into completely separate logical tasks.
-      5. DATE RULE: The user may use relative time (e.g., "tomorrow", "next week"). Today's actual date is **${today}**. You MUST convert their relative time into a strict "YYYY-MM-DD" format and map it to any Date columns.
-      6. STATUS RULE: If there is a status column, default it to "To Do" or "Not Started".
+      4. TASK BREAKDOWN RULE: Break multiple tasks down into completely separate logical JSON objects.
+      5. DATE RULE: Convert relative time (e.g., "tomorrow") into a strict "YYYY-MM-DD" format. Today is ${todayText} (${todayISO}).
+      6. STATUS RULE: Default to "To Do" or "Not Started".
     `;
   }
 
@@ -111,8 +114,9 @@ async function extractDataUsingSchema(aiParts, schemaProperties, taskType) {
     
     Instructions:
     1. Extract all matching information from the input to fill the database columns.
-    2. RESPOND ONLY WITH A JSON ARRAY OF OBJECTS (e.g., [ {task 1}, {task 2} ]). Even if there is only 1 item, wrap it in an array!
+    2. RESPOND ONLY WITH A JSON ARRAY OF OBJECTS (e.g., [ {task 1} ]). Even if there is only 1 item, wrap it in an array!
     3. CRITICAL VALIDATION: Add a special key called "_isValid" (boolean) to each object. Set to true if it contains actual data.
+    7. STRICT LINK RULE: You MUST extract any URL/Link provided in the prompt and map it directly to the "Reference Link" or "Website" column.
     ${specificRules}
   `;
 
@@ -128,6 +132,11 @@ async function extractDataUsingSchema(aiParts, schemaProperties, taskType) {
 }
 
 // --- 6. THE MESSAGE LISTENER ---
+discordClient.on('ready', () => {
+  console.log(`✅ Bot is logged in as ${discordClient.user.tag}!`);
+  console.log(`✅ Bot is monitoring the following channel IDs: ${Object.keys(channelRouter).join(', ')}`);
+});
+
 discordClient.on('messageCreate', async (message) => {
   if (message.author.bot) return;
   
@@ -173,20 +182,22 @@ discordClient.on('messageCreate', async (message) => {
     // Step 3: Fetch Schema
     const { schemaProperties, targetParentPayload } = await getDatabaseSchema(route.dbId);
 
-    // Step 4: Run AI Inference (Now expects an ARRAY of tasks back)
+    // Step 4: Run AI Inference
     const extractedDataArray = await extractDataUsingSchema(geminiPayloadParts, schemaProperties, route.type);
     console.log("AI Extracted Array:", extractedDataArray);
 
     let createdCount = 0;
 
-    // 🚀 NEW: LOOP THROUGH EVERY EXTRACTED TASK
+    // Step 5: Process and Push Payload
     for (const extractedData of extractedDataArray) {
       if (extractedData._isValid === false) continue;
 
       const finalPropertiesPayload = {};
       for (const [columnName, columnSchema] of Object.entries(schemaProperties)) {
         const aiValue = extractedData[columnName];
-        if (aiValue === undefined || aiValue === null || columnName === '_isValid') continue;
+        
+        // 🔥 THE FIX: Skip empty strings ('') so Notion doesn't crash!
+        if (aiValue === undefined || aiValue === null || aiValue === '' || columnName === '_isValid') continue;
 
         switch (columnSchema.type) {
           case 'title':
@@ -215,18 +226,19 @@ discordClient.on('messageCreate', async (message) => {
             finalPropertiesPayload[columnName] = { email: String(aiValue).trim() };
             break;
           case 'date':
-            // Maps the exact YYYY-MM-DD calculated by Gemini into Notion's calendar!
+            // Forces strict parsing to avoid Notion API crashes
             finalPropertiesPayload[columnName] = { date: { start: String(aiValue).trim() } };
             break;
         }
       }
 
+      // Bulletproof Link Injection
       if (urlsFound && urlsFound.length > 0) {
         if (schemaProperties['Reference Link']) finalPropertiesPayload['Reference Link'] = { url: urlsFound[0] };
         else if (schemaProperties['Website']) finalPropertiesPayload['Website'] = { url: urlsFound[0] };
       }
 
-      // Push each individual task payload directly to Notion
+      // Push payload directly to Notion
       await notion.pages.create({
         parent: targetParentPayload,
         properties: finalPropertiesPayload
